@@ -1,40 +1,42 @@
-# TuiGram: Chicken Scheme -> C -> link with Nim
+# TuiGram: Nim core + встроенный Chicken Scheme (libchicken)
+#
+# Chicken подключается как библиотека (-lchicken): плагины .scm
+# выполняются в рантайме, поэтому пересборка при изменении плагина
+# не нужна (есть горячая перезагрузка по :reload).
 
-CHICKEN ?= csc
 NIM     ?= nim
+CHICKEN ?= csc
 CC      ?= cc
 
-SCM_SRC   = scripts/user.scm
-SCM_C     = build/user.c
-SCM_OBJ   = build/user.o
-NIM_OBJ   = build/tuigram.o
+NIM_SRC   = src/tuigram.nim
 TARGET    = build/tuigram
 
-.PHONY: all run clean
+# Флаги линковки Chicken: заголовки не нужны (свои extern-прототипы
+# в src/scheme/bridge.nim), нужен только сам libchicken.
+LDFLAGS   ?= -lchicken
+
+.PHONY: all run clean test schema
 
 all: $(TARGET)
 
-# 1) Chicken compiles user.scm straight to C
-$(SCM_C): $(SCM_SRC)
+$(TARGET): $(NIM_SRC) $(wildcard src/*/*.nim) $(wildcard src/*.nim)
 	mkdir -p build
-	$(CHICKEN) -t $(SCM_SRC) -o $(SCM_C)
-
-# 2) plain C object
-$(SCM_OBJ): $(SCM_C)
-	$(CC) -c $(SCM_C) -o $(SCM_OBJ) $(shell pkg-config --cflags chicken 2>/dev/null || echo -I/usr/include/chicken)
-
-# 3) Nim core compiles to C and keeps its object files
-$(NIM_OBJ):
-	$(NIM) c --compileOnly --nimcache:build/nimcache src/tuigram.nim
-
-# 4) final link: Nim objects + Chicken runtime + our scheme object
-$(TARGET): $(SCM_OBJ) $(NIM_OBJ)
-	$(CC) build/nimcache/tuigram.o $(SCM_OBJ) \
-		-o $(TARGET) \
-		$(shell pkg-config --libs chicken 2>/dev/null || echo -lchicken -lm)
+	$(NIM) c --outdir:build -o:$(TARGET) $(NIM_SRC)
 
 run: $(TARGET)
 	./$(TARGET)
+
+# Тесты: юнит-тесты моста, модели и S-парсера
+test: $(TARGET)
+	mkdir -p build
+	$(NIM) c --hints:off --outdir:build -o:build/sexp_test tests/sexp_test.nim
+	./build/sexp_test
+	$(NIM) c --hints:off --outdir:build -o:build/model_test tests/model_test.nim
+	./build/model_test
+	$(NIM) c --hints:off --outdir:build -o:build/bridge_test tests/bridge_test.nim
+	./build/bridge_test
+	$(NIM) c --hints:off --outdir:build -o:build/tlparser_test tests/tlparser_test.nim
+	./build/tlparser_test
 
 # скачиваем canonical TL-схему (MTProto layer) из TDLib
 schema:

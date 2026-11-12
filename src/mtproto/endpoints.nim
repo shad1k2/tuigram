@@ -18,6 +18,9 @@ const
   # Альтернативные порты (обычно тоже открыты, если 443 режут)
   altPorts* = [443, 80, 5222]
 
+  # DC по умолчанию (Амстердам) — как в официальных клиентах.
+  defaultDc* = DcId(2)
+
 proc endpoint*(dc: DcId): Endpoint = dcEndpoints[dc]
 
 proc wsProxyUrl*(base: string, dc: DcId): string =

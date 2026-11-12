@@ -4,3 +4,10 @@ build/
 nimcache/
 tuigram.conf
 tmp/
+
+# скомпилированные бинарники модулей ( nim c src/... )
+src/mtproto/secure
+src/mtproto/crypto/ige
+src/mtproto/schema/serial
+src/mtproto/schema/tlparser
+src/scheme/bridge

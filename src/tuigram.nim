@@ -1,19 +1,48 @@
 ## TuiGram — точка входа.
-## Chicken Scheme владеет main() и петлёй события,
-## Nim здесь инициализирует ядро и выдаёт control-flow наружу.
+##
+## Nim владеет main() и главным циклом; Scheme (встроенный libchicken)
+## — слой плагинов: хоткеи, макросы, фильтры.
 
+import std/os
 import tui/app
 import scheme/bridge
 
-proc tuigramInit* {.exportc: "tuigram_init".} =
-  ## Вызывается из Chicken-стороны при старте.
-  bridge.init()
-  tui.boot()
+const
+  bootstrapPath = "src/scheme/bootstrap.scm"
+  userScriptPath = "scripts/user.scm"
+  pluginDir = "plugins"
 
-proc tuigramTick* {.exportc: "tuigram_tick".} =
-  ## Один шаг главного цикла (дергается из Scheme).
-  tui.tick()
+proc findFile(name: string): string =
+  ## Ищет файл рядом с бинарником, затем в исходниках (для запуска из репо).
+  let exeDir = getAppDir()
+  for candidate in [exeDir / name, exeDir / ".." / name, name,
+                    "src/scheme/" / name]:
+    if fileExists(candidate):
+      return candidate
+  ""
 
-proc tuigramShutdown* {.exportc: "tuigram_shutdown".} =
-  bridge.shutdown()
-  tui.shutdown()
+proc main() =
+  var a = newApp()
+  a.bridge = Bridge()
+
+  if not a.bridge.init():
+    stderr.writeLine("Scheme-рантайм не поднялся: " & a.bridge.lastError)
+  else:
+    let boot = findFile(bootstrapPath)
+    if boot.len > 0:
+      if not a.bridge.evalFile(boot):
+        stderr.writeLine("bootstrap не загрузился: " & a.bridge.lastError)
+    let user = findFile(userScriptPath)
+    if user.len > 0:
+      if not a.bridge.evalFile(user):
+        stderr.writeLine("user.scm не загрузился: " & a.bridge.lastError)
+    let plugins = findFile(pluginDir)
+    if plugins.len > 0:
+      a.bridge.loadPluginDir(plugins)
+
+  a.boot()
+  a.run()
+  a.shutdown()
+
+when isMainModule:
+  main()

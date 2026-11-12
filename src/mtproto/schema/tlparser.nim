@@ -108,14 +108,12 @@ proc parseSchema*(text: string): TlSchema =
       continue
     let c = parseConstructorLine(line)
     if c.isSome:
-      let cc = c.get
+      var cc = c.get
+      cc.section = section
       result.constructors[cc.name] = cc
       result.byId[cc.id] = cc.name
       if section == tsFunctions:
         result.functions.add cc.name
-      else:
-        cc.section = tsTypes
-        result.constructors[cc.name] = cc
 
 proc get*(s: TlSchema, name: string): Option[TlConstructor] =
   if s.constructors.hasKey name:

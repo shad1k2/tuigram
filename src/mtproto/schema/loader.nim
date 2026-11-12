@@ -5,9 +5,11 @@
 import std/[os, streams, strformat]
 import tlparser
 
-const schemaPath* = getAppDir() / "schema" / "api.tl"
+proc schemaPath*(): string =
+  ## Путь к схеме рядом с бинарником (getAppDir нельзя в const).
+  getAppDir() / "schema" / "api.tl"
 
-proc loadSchema*(path: string = schemaPath): TlSchema =
+proc loadSchema*(path: string = schemaPath()): TlSchema =
   if not fileExists(path):
     raise newException(IOError, &"api.tl не найден по {path}. Запусти: make schema")
   var f = open(path, fmRead)

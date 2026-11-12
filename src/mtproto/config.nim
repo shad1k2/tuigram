@@ -1,14 +1,13 @@
 ## Конфигурация TuiGram.
 ## api_id/api_hash берём из окружения или tuigram.conf (не коммитим их!).
 
-import std/[os, strutils, parsecfg]
-
+import std/[os, strutils, parsecfg, tables]
 type
   TransportKind* = enum
     tkDirectTcp  ## обычный MTProto TCP (для стран без блокировок)
     tkWsProxy    ## MTProto поверх WSS через tg-ws-proxy (Cloudflare Worker)
 
-  Config* = object
+  AppConfig* = object
     apiId*: int
     apiHash*: string
     dcId*: int
@@ -20,7 +19,7 @@ type
     systemVersion*: string
     appVersion*: string
 
-proc loadConfig*(): Config =
+proc loadAppConfig*(): AppConfig =
   result.dcId = 2 # Амстердам — привычный дефолт
   result.transport = tkDirectTcp
   result.deviceModel = "tuigram-tui"
@@ -28,31 +27,36 @@ proc loadConfig*(): Config =
   result.appVersion = "0.1.0"
 
   # окружение имеет приоритет
-  if envExists "TUIGRAM_API_ID":
+  if existsEnv "TUIGRAM_API_ID":
     result.apiId = parseInt(getEnv "TUIGRAM_API_ID")
-  if envExists "TUIGRAM_API_HASH":
+  if existsEnv "TUIGRAM_API_HASH":
     result.apiHash = getEnv "TUIGRAM_API_HASH"
-  if envExists "TUIGRAM_WS_PROXY":
+  if existsEnv "TUIGRAM_WS_PROXY":
     result.wsProxyUrl = getEnv "TUIGRAM_WS_PROXY"
     if result.wsProxyUrl.len > 0:
       result.transport = tkWsProxy
 
-  # затем tuigram.conf (format parsecfg: key = value)
+  # затем tuigram.conf (format parsecfg: key = value в секции "")
   let confPath = getAppDir() / "tuigram.conf"
   if fileExists confPath:
-    var f = open confPath
-    var pc: Config = result
-    pc = parseCfgStream(f, "tuigram.conf")
-    f.close()
-    if pc.hasKey("api_id"): result.apiId = pc.get("api_id").parseInt
-    if pc.hasKey("api_hash"): result.apiHash = pc.get("api_hash")
-    if pc.hasKey("ws_proxy"):
-      result.wsProxyUrl = pc.get("ws_proxy")
-      if result.wsProxyUrl.len > 0:
-        result.transport = tkWsProxy
-    if pc.hasKey("dc"): result.dcId = pc.get("dc").parseInt
+    var pc: parsecfg.Config
+    try:
+      pc = loadConfig(confPath)
+    except CatchableError as e:
+      stderr.writeLine("tuigram.conf: " & e.msg)
+      return
+    # parsecfg хранит данные по секциям; наши ключи лежат в секции ""
+    let section = if pc.hasKey(""): pc[""] else: nil
+    if section != nil:
+      if section.hasKey("api_id"): result.apiId = section["api_id"].parseInt
+      if section.hasKey("api_hash"): result.apiHash = section["api_hash"]
+      if section.hasKey("ws_proxy"):
+        result.wsProxyUrl = section["ws_proxy"]
+        if result.wsProxyUrl.len > 0:
+          result.transport = tkWsProxy
+      if section.hasKey("dc"): result.dcId = section["dc"].parseInt
 
-proc validate*(c: Config): seq[string] =
+proc validate*(c: AppConfig): seq[string] =
   ## Возвращает список ошибок (пустой = ок).
   var errs: seq[string]
   if c.apiId <= 0:

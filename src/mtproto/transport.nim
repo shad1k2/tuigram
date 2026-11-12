@@ -19,9 +19,8 @@ proc encodeFrame*(payload: seq[byte]): seq[byte] =
       ((n shr 8) and 0xff).byte,
       ((n shr 16) and 0xff).byte]
   result.add payload
-  # дотягиваем до кратности 4 паддингом (серверу плевать — длина известна)
-  let pad = (4 - result.len mod 4) mod 4
-  result.add repeat(0xff'u8, pad)
+  # паддинга нет: в abridged длина задаётся в словах (4 байта),
+  # поэтому payload обязан быть кратен 4 — ровно столько и кодируется.
 
 type
   FrameDecoder* = object
@@ -33,9 +32,8 @@ proc feed*(d: var FrameDecoder, chunk: openArray[byte]) =
 proc tryPop*(d: var FrameDecoder): seq[byte] =
   ## Пытаемся достать 1 кадр из буфера; пустая seq = данных не хватает.
   if d.buf.len == 0: return
-  var
-    pos = 0
-    n: int
+  var pos = 0
+  var n: int
   let first = d.buf[0]
   if first != 0x7f'u8:
     n = first.int
@@ -51,7 +49,7 @@ proc tryPop*(d: var FrameDecoder): seq[byte] =
 
 # --- тест-вектор (лапша уровня unit-теста) ---
 when isMainModule:
-  let payload = @[0xaa, 0xbb, 0xcc, 0xdd]
+  let payload: seq[byte] = @[0xaa'u8, 0xbb'u8, 0xcc'u8, 0xdd'u8]
   let frame = encodeFrame(payload)
   doAssert frame[0] == 1'u8 and frame[^1] == 0xdd'u8
   var dec: FrameDecoder

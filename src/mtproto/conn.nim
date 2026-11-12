@@ -8,7 +8,7 @@ import config, endpoints, transport, wsproxy
 
 type
   Conn* = ref object
-    cfg*: Config
+    cfg*: AppConfig
     dc*: DcId
     case direct: bool
     of true:
@@ -16,7 +16,7 @@ type
     of false:
       ws*: WsChannel
 
-proc open*(cfg: Config, dc: DcId = dcId defaultDc): Future[Conn] {.async.} =
+proc open*(cfg: AppConfig, dc: DcId = defaultDc): Future[Conn] {.async.} =
   ## Поднимает соединение выбранным транспортом.
   new result
   result.cfg = cfg
