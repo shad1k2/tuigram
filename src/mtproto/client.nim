@@ -26,15 +26,26 @@ import session
 import secure
 import obfuscated
 import transport
+import inflate
 import crypto/[bn, rsa, ige]
 
 type
   MtprotoError* = object of CatchableError
+  RpcError* = object of MtprotoError
+    code*: int
+    error*: string
 
   WireMode* = enum
     ## wmPlain — обычный intermediate (по умолчанию для прямого TCP);
     ## wmObfuscated — с обфускацией (для WS и обхода блокировок).
     wmPlain, wmObfuscated
+
+  Pending* = ref object
+    fut*: Future[seq[byte]]
+    body*: seq[byte]
+    contentRelated*: bool
+    msgId*: uint64
+    wasInit*: bool           ## тело завёрнуто в initConnection
 
   Client* = ref object
     sock*: AsyncSocket
@@ -46,7 +57,17 @@ type
     mode*: WireMode
     pendingMagic*: string   ## магия протокола, которую надо дослать
                             ## перед первым кадром (обычный intermediate)
-    pending*: Table[int64, Future[seq[byte]]]  ## msg_id -> ожидание ответа
+    pending*: Table[int64, Pending]  ## msg_id -> ожидание ответа
+    pendingAcks*: seq[uint64]        ## content-related msg_id, ждущие msgs_ack
+    updates*: seq[seq[byte]]         ## входящие update-тела для TUI
+    # --- initConnection (первый запрос на соединении) ---
+    apiId*: int
+    deviceModel*: string
+    systemVersion*: string
+    appVersion*: string
+    langCode*: string
+    layer*: int                    ## номер TL-слоя для invokeWithLayer
+    inited*: bool                    ## соединение уже инициализировано
 
 const
   cReqPqMulti* = 0xbe7e8ef1'u32
@@ -66,6 +87,14 @@ const
   cPong* = 0x347773c5'u32
   cMsgsAck* = 0x62d6b459'u32
   cMsgContainer* = 0x73f1f8dc'u32
+  cGzipPacked* = 0x3072cfa1'u32
+  cPing* = 0x7abe77ec'u32
+  cBadServerSalt* = 0xedab447b'u32
+  cBadMsgNotification* = 0xa7eff811'u32
+  cMsgsStateReq* = 0xda69fb52'u32
+  cInitConnection* = 0xc1cd5ea9'u32
+  cInvokeWithLayer* = 0xda9b0d0d'u32
+  defaultLayer* = 233   ## слой TL, как у Telethon 1.46 (схема совместима)
 
 proc newClient*(dc: int, schema: TlSchema,
                 mode: WireMode = wmPlain): Client =
@@ -74,13 +103,22 @@ proc newClient*(dc: int, schema: TlSchema,
   result.schema = schema
   result.mode = mode
   result.session = newSession()
-  result.pending = initTable[int64, Future[seq[byte]]]()
+  result.pending = initTable[int64, Pending]()
+  result.pendingAcks = @[]
+  result.updates = @[]
+  result.deviceModel = "tuigram"
+  result.systemVersion = "posix"
+  result.appVersion = "0.1.0"
+  result.langCode = "en"
+  result.layer = defaultLayer
+  result.inited = false
   result.decoder = transport.initDecoder(transport.tkIntermediate)
 
 proc openLink*(c: Client, ip: string, port: int): Future[void] {.async.} =
   ## Подключается к DC.
   c.sock = newAsyncSocket(buffered = false)
   await c.sock.connect(ip, Port(port))
+  c.inited = false   # новое соединение — нужен initConnection
   if c.mode == wmObfuscated:
     # 64-байтный init-пакет; обфускатор и handshake — из ОДНОГО init,
     # иначе сервер не сможет расшифровать наш поток.
@@ -92,6 +130,14 @@ proc openLink*(c: Client, ip: string, port: int): Future[void] {.async.} =
     # Отправляем её ОДНИМ пакетом вместе с первым кадром — сервер
     # ждёт заголовок протокола до первого сообщения.
     c.pendingMagic = "\xee\xee\xee\xee"
+
+proc openAuthorized*(c: Client, ip: string, port: int,
+                     authKey: seq[byte]): Future[void] {.async.} =
+  ## Подключение с уже готовым auth_key (без рукопожатия).
+  if authKey.len != 256:
+    raise newException(MtprotoError, "auth_key должен быть 256 байт")
+  c.session.authKey = authKey
+  await c.openLink(ip, port)
 
 proc sendRaw*(c: Client, data: seq[byte]): Future[void] {.async.} =
   ## Отправляет байты (с обфускацией, если она включена).
@@ -209,68 +255,216 @@ proc requestPlain*(c: Client, body: seq[byte],
     if innerLen < 0 or innerLen > r.rem: continue
     return r.readBytes(innerLen.int)
 
-proc sendMessage*(c: Client, body: seq[byte]): Future[uint64] {.async.} =
-  ## Отправляет зашифрованное сообщение (auth_key есть) в контейнере.
-  let msgId = c.session.nextMsgId()
-  let seqNo = c.session.contentSeqNo()
-  let encrypted = encryptEnvelope(c.session.authKey, c.session.salt,
-                                  c.session.sessionId, msgId, seqNo, body,
-                                  keyXClient)
-  var msgs: seq[tuple[msgId: uint64, body: seq[byte]]] = @[
-    (msgId: msgId, body: encrypted)]
-  await c.sendRaw(packContainer(msgs))
+# ---------------- зашифрованные запросы ----------------
+
+proc nextEncrypted*(c: Client, body: seq[byte], contentRelated: bool):
+    tuple[msgId: uint64, frame: seq[byte]] =
+  ## Готовит зашифрованный конверт (без отправки).
+  let id = c.session.nextMsgId()
+  let seqNo = if contentRelated: c.session.contentSeqNo()
+              else: c.session.nonContentSeqNo()
+  let frame = encryptEnvelope(c.session.authKey, c.session.salt,
+                              c.session.sessionId, id, seqNo, body, keyXClient)
+  (msgId: id, frame: frame)
+
+proc sendBody*(c: Client, body: seq[byte],
+               contentRelated = true): Future[uint64] {.async.} =
+  ## Шлёт одно сообщение отдельным конвертом (без контейнера).
+  ## Для одного запроса это валидный MTProto-пакет.
+  let (msgId, frame) = c.nextEncrypted(body, contentRelated)
+  await c.sendRaw(frame)
   result = msgId
 
-proc dispatch*(c: Client, msgId: uint64, body: seq[byte]) =
-  ## Раздаёт ответ ожидающему запросу.
-  if c.pending.hasKey(msgId.int64):
-    let fut = c.pending[msgId.int64]
-    c.pending.del msgId.int64
-    fut.complete(body)
+proc flushAcks(c: Client) {.async.} =
+  ## Отправляет msgs_ack на все полученные content-related сообщения.
+  if c.pendingAcks.len == 0: return
+  let ids = c.pendingAcks
+  c.pendingAcks = @[]
+  let ack = buildMsgsAck(ids)
+  discard await c.sendBody(ack, false)
 
-proc handleIncoming*(c: Client, payload: seq[byte]) =
-  ## Разбирает входящее зашифрованное сообщение.
-  if payload.len < 24:
+proc processBody(c: Client, msgId: uint64, seqNo: uint32,
+                 body: seq[byte]): Future[void] {.async.} =
+  ## Разбирает одно (уже расшифрованное) сообщение: контейнер, gzip,
+  ## rpc_result, сервисные сообщения или update.
+  if body.len < 4:
     return
+  # content-related (нечётный seqno) надо подтверждать msgs_ack
+  if seqNo mod 2 == 1 and msgId notin c.pendingAcks:
+    c.pendingAcks.add msgId
   var r: TlReader
-  r.buf = payload
+  r.buf = body
   let ctor = r.readConstructor()
-  if ctor == cMsgsAck:
+  case ctor
+  of cMsgContainer:
+    let n = r.readInt()
+    for i in 0 ..< n:
+      if r.rem < 16: break
+      let innerId = r.readLong().uint64
+      let innerSeq = r.readInt().uint32
+      let innerLen = r.readInt()
+      if innerLen < 0 or innerLen > r.rem: break
+      let innerBody = r.readBytes(innerLen.int)
+      await c.processBody(innerId, innerSeq, innerBody)
+  of cGzipPacked:
+    let packed = r.readString()
+    var raw: seq[byte]
+    for ch in packed: raw.add ch.byte
+    try:
+      let inflated = inflateZlib(raw)
+      await c.processBody(msgId, seqNo, inflated)
+    except CatchableError:
+      discard
+  of cRpcResult:
+    let reqMsgId = r.readLong()
+    # rpc_result#f35c6d01 req_msg_id:long result:Object —
+    # result это «голый» TL-объект (НЕ length-prefixed строка!),
+    # занимает всё сообщение до конца.
+    var res: seq[byte] = @[]
+    if r.pos < r.buf.len:
+      res = r.buf[r.pos ..< r.buf.len]
+    # большие ответы (config, dialogs) сервер сжимает: gzip_packed
+    # может лежать ПРЯМО внутри rpc_result — распаковываем здесь.
+    if res.len >= 4:
+      var gr: TlReader
+      gr.buf = res
+      if gr.readConstructor() == cGzipPacked:
+        let packed = gr.readString()
+        var raw: seq[byte]
+        for ch in packed: raw.add ch.byte
+        try:
+          let inflated = inflateZlib(raw)
+          if getEnv("TUIGRAM_DEBUG") != "":
+            stderr.writeLine("[rpc] gzip_packed распакован: ",
+                             res.len, " -> ", inflated.len)
+          res = inflated
+        except CatchableError as e:
+          if getEnv("TUIGRAM_DEBUG") != "":
+            var headHex = ""
+            for i in 0 ..< min(8, raw.len):
+              headHex.add toHex(raw[i], 2)
+            stderr.writeLine("[rpc] gzip НЕ распакован: ", e.msg,
+                             " raw.len=", raw.len, " head=", headHex)
+      if getEnv("TUIGRAM_DEBUG") != "":
+        var rr: TlReader
+        rr.buf = res
+        stderr.writeLine("[rpc] result ctor=0x", toHex(rr.readConstructor(), 8),
+                         " len=", res.len)
+    if c.pending.hasKey(reqMsgId):
+      let p = c.pending[reqMsgId]
+      c.pending.del reqMsgId
+      var isError = false
+      var errText = ""
+      if res.len >= 4:
+        var er: TlReader
+        er.buf = res
+        if er.readConstructor() == cRpcError:
+          isError = true
+          let code = er.readInt()
+          errText = er.readString()
+          var e = newException(RpcError, "RPC " & $code & ": " & errText)
+          e.code = code.int
+          e.error = errText
+          p.fut.fail(e)
+      if not isError:
+        p.fut.complete(res)
+      # соединение инициализировано, если завёрнутый запрос прошёл
+      # (ошибки CONNECTION_* — обёртку не приняли, в следующий раз снова)
+      if p.wasInit and not (isError and errText.startsWith("CONNECTION_")):
+        c.inited = true
+  of cRpcError:
+    discard
+  of cNewSessionCreated:
+    discard r.readLong()          # first_msg_id
+    discard r.readLong()          # unique_id
+    let salt = r.readLong()
+    c.session.salt = salt.uint64
+  of cBadServerSalt:
+    let badMsgId = r.readLong()
+    discard r.readInt()           # bad_msg_seqno
+    discard r.readInt()           # error_code
+    let newSalt = r.readLong()
+    c.session.salt = newSalt.uint64
+    if c.pending.hasKey(badMsgId):
+      let p = c.pending[badMsgId]
+      c.pending.del badMsgId
+      # переотправляем с новым msg_id и правильной солью
+      let (newId, frame) = c.nextEncrypted(p.body, p.contentRelated)
+      p.msgId = newId
+      c.pending[newId.int64] = p
+      await c.sendRaw(frame)
+  of cPing:
+    let pingId = r.readLong()
+    var w: TlWriter
+    w.writeConstructor cPong
+    w.writeLong msgId.int64       # msg_id, на который отвечаем
+    w.writeLong pingId
+    discard await c.sendBody(w.buf, false)
+  of cPong, cMsgsAck, cBadMsgNotification, cMsgsStateReq:
+    discard
+  else:
+    # апдейты и прочее — складываем для TUI
+    c.updates.add body
+
+proc processFrame(c: Client, frame: seq[byte]): Future[void] {.async.} =
+  ## Расшифровывает кадр и разбирает сообщение.
+  if frame.len < 24:
     return
-  var body: seq[byte]
+  var dec: tuple[msgId: uint64, seqNo: uint32, body: seq[byte]]
   try:
-    body = c.session.decryptMessage(payload)
+    dec = c.session.decryptMessageEx(frame)
   except CatchableError:
     return
-  let parts = unpackContainer(body)
-  if parts.len > 0:
-    for p in parts:
-      c.handleIncoming(p.body)
-    return
-  if body.len < 16:
-    return
-  var r2: TlReader
-  r2.buf = body
-  let innerId = r2.readLong().uint64
-  discard r2.readInt()
-  let innerLen = r2.readInt()
-  if innerLen < 0 or innerLen > r2.rem:
-    return
-  c.dispatch(innerId, r2.readBytes(innerLen.int))
+  await c.processBody(dec.msgId, dec.seqNo, dec.body)
 
-proc request*(c: Client, body: seq[byte], timeoutMs = 15000): Future[seq[byte]] {.async.} =
+proc pumpOnce*(c: Client): Future[void] {.async.} =
+  ## Читает один кадр и обрабатывает его (включая отправку ack'ов).
+  let frame = await c.recvFrame()
+  await c.processFrame(frame)
+  await c.flushAcks()
+
+proc wrapInitConnection*(c: Client, body: seq[byte]): seq[byte] =
+  ## Первый запрос на соединении: invokeWithLayer(layer,
+  ## initConnection(... query)). Без этого сервер отвечает
+  ## CONNECTION_NOT_INITED / CONNECTION_LAYER_INVALID.
+  ## query:!X кладётся «голыми» байтами внутреннего вызова.
+  var w: TlWriter
+  w.writeConstructor cInitConnection
+  w.writeInt 0                      # flags: без proxy/params
+  w.writeInt c.apiId.int32
+  w.writeString c.deviceModel
+  w.writeString c.systemVersion
+  w.writeString c.appVersion
+  w.writeString c.langCode          # system_lang_code
+  w.writeString ""                  # lang_pack
+  w.writeString c.langCode          # lang_code
+  w.writeBytes body                 # query
+  let inner = w.buf
+  var w2: TlWriter
+  w2.writeConstructor cInvokeWithLayer
+  w2.writeInt c.layer.int32
+  w2.writeBytes inner
+  result = w2.buf
+
+proc request*(c: Client, body: seq[byte],
+              timeoutMs = 15000): Future[seq[byte]] {.async.} =
   ## Отправляет зашифрованный запрос и ждёт ответ с тем же msg_id.
-  let msgId = await c.sendMessage(body)
-  var fut = newFuture[seq[byte]]()
-  c.pending[msgId.int64] = fut
+  let payload = if c.inited: body else: c.wrapInitConnection(body)
+  var p = Pending(body: payload, contentRelated: true,
+                  wasInit: not c.inited,
+                  fut: newFuture[seq[byte]]())
+  let (msgId, frame) = c.nextEncrypted(payload, true)
+  p.msgId = msgId
+  c.pending[msgId.int64] = p
+  await c.sendRaw(frame)
   let deadline = epochTime() + timeoutMs.float / 1000.0
-  while not fut.finished:
+  while not p.fut.finished:
     if epochTime() > deadline:
-      c.pending.del msgId.int64
+      if c.pending.hasKey(p.msgId.int64):
+        c.pending.del p.msgId.int64
       raise newException(MtprotoError, "таймаут ответа на запрос")
-    let payload = await c.recvFrame()
-    c.handleIncoming(payload)
-  return fut.read()
+    await c.pumpOnce()
+  return p.fut.read()
 
 # ---------------- рукопожатие авторизации ----------------
 
@@ -581,9 +775,7 @@ proc handshake*(c: Client, rsaKeys: seq[RsaKey]): Future[seq[byte]] {.async.} =
   if ctor4 == cDhGenFail:
     raise newException(MtprotoError, "сервер отклонил DH-параметры")
 
-  # стартовый server_salt = new_nonce[0:8] XOR server_nonce[0:8]
-  var salt: uint64
-  for i in 0 ..< 8:
-    salt = salt or (uint64(newNonce[i] xor serverNonce[i]) shl (8 * i))
-  c.session.salt = salt
+  # salt оставляем 0: настоящий сервер пришлёт в new_session_created
+  # (как в Telethon), либо в bad_server_salt — обработаем и переспросим.
+  c.session.salt = 0
   result = authKeyBytes

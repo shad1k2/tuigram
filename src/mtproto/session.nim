@@ -15,6 +15,10 @@ import schema/serial
 import secure
 
 type
+  ## Сообщение внутри msg_container.
+  ## Формат по TL: msg_id:long seqno:int bytes:int body:Object
+  InnerMessage* = tuple[msgId: uint64, seqNo: uint32, body: seq[byte]]
+
   Session* = ref object
     authKey*: seq[byte]     ## 256 байт (пусто = нет ключа)
     sessionId*: uint64
@@ -45,13 +49,15 @@ proc bytesToU64Le(b: openArray[byte]): uint64 =
   result = v
 
 proc newSession*(authKey: seq[byte] = @[]): Session =
-  ## Новая сессия: случайный session_id и salt.
+  ## Новая сессия: случайный session_id.
+  ## Начальный salt = 0, как в Telethon: настоящий сервер пришлёт
+  ## в new_session_created (или в bad_server_salt, если 0 не приняли).
   new result
   result.authKey = authKey
   var buf: array[8, byte]
   discard randomBytes(buf)
   result.sessionId = bytesToU64Le(buf)
-  result.salt = result.sessionId
+  result.salt = 0
   result.seqNo = 0
 
 proc nextMsgId*(s: Session): uint64 =
@@ -77,19 +83,20 @@ proc nonContentSeqNo*(s: Session): uint32 =
   ## Чётный; счётчик НЕ увеличивается.
   result = s.seqNo * 2
 
-proc packContainer*(messages: seq[tuple[msgId: uint64, body: seq[byte]]]): seq[byte] =
+proc packContainer*(messages: seq[InnerMessage]): seq[byte] =
   ## Упаковывает сообщения в msg_container.
-  ## Внутри контейнера каждое сообщение: msg_id(8) + len(4) + body.
+  ## Внутри: msg_id(8) + seqno(4) + len(4) + body (см. message#5bb8e511).
   var w: TlWriter
   w.writeConstructor cMsgContainer
   w.writeInt messages.len.int32
-  for (id, body) in messages:
-    w.writeLong id.int64
-    w.writeInt body.len.int32
-    w.writeBytes body
+  for m in messages:
+    w.writeLong m.msgId.int64
+    w.writeInt m.seqNo.int32
+    w.writeInt m.body.len.int32
+    w.writeBytes m.body
   result = w.buf
 
-proc packGzip*(messages: seq[tuple[msgId: uint64, body: seq[byte]]]): seq[byte] =
+proc packGzip*(messages: seq[InnerMessage]): seq[byte] =
   ## Упаковывает сообщения в gzip_packed (данные не сжимаются —
   ## Telegram примет и без сжатия, но поле должно быть корректным).
   var w: TlWriter
@@ -111,19 +118,24 @@ proc encryptMessage*(s: Session, body: seq[byte], contentRelated = true,
   let seqNo = if contentRelated: s.contentSeqNo() else: s.nonContentSeqNo()
   result = encryptEnvelope(s.authKey, s.salt, s.sessionId, id, seqNo, body, x)
 
-proc decryptMessage*(s: Session, data: seq[byte]): seq[byte] =
-  ## Расшифровывает входящее сообщение, возвращает тело (TL).
+proc decryptMessageEx*(s: Session, data: seq[byte]):
+    tuple[msgId: uint64, seqNo: uint32, body: seq[byte]] =
+  ## Расшифровывает входящее сообщение, возвращает заголовок и тело (TL).
   if s.authKey.len == 0:
     raise newException(ValueError, "нет auth_key")
   let dec = decryptEnvelope(s.authKey, data, keyXServer)
   # server salt может обновиться
   if dec.salt != 0:
     s.salt = dec.salt
-  result = dec.body
+  result = (msgId: dec.msgId, seqNo: dec.seqNo, body: dec.body)
 
-proc unpackContainer*(body: seq[byte]): seq[tuple[msgId: uint64, body: seq[byte]]] =
-  ## Разбирает msg_container / gzip_packed на список сообщений.
-  ## Если это не контейнер — возвращает пустой список.
+proc decryptMessage*(s: Session, data: seq[byte]): seq[byte] =
+  ## Расшифровывает входящее сообщение, возвращает тело (TL).
+  decryptMessageEx(s, data).body
+
+proc unpackContainer*(body: seq[byte]): seq[InnerMessage] =
+  ## Разбирает msg_container на список сообщений.
+  ## gzip_packed распаковывать должен вызывающий (zlib.nim).
   if body.len < 4:
     return
   var r: TlReader
@@ -132,12 +144,13 @@ proc unpackContainer*(body: seq[byte]): seq[tuple[msgId: uint64, body: seq[byte]
   if ctor == cMsgContainer:
     let n = r.readInt()
     for i in 0 ..< n:
-      if r.rem < 12: break
+      if r.rem < 16: break
       let innerId = r.readLong().uint64
+      let innerSeq = r.readInt().uint32
       let innerLen = r.readInt()
       if innerLen < 0 or innerLen > r.rem: break
       let msg = r.readBytes(innerLen.int)
-      result.add (msgId: innerId, body: msg)
+      result.add (msgId: innerId, seqNo: innerSeq, body: msg)
   elif ctor == cGzipPacked:
     # данные сжаты — без zlib распаковать нельзя, отдаём как есть
     return
@@ -199,16 +212,18 @@ when isMainModule:
   for ch in "first": m1.add ch.byte
   var m2: seq[byte]
   for ch in "second": m2.add ch.byte
-  var msgs: seq[tuple[msgId: uint64, body: seq[byte]]] = @[
-    (msgId: 111'u64, body: m1),
-    (msgId: 222'u64, body: m2),
+  var msgs: seq[InnerMessage] = @[
+    (msgId: 111'u64, seqNo: 3'u32, body: m1),
+    (msgId: 222'u64, seqNo: 5'u32, body: m2),
   ]
   let packed = packContainer(msgs)
   let unpacked = unpackContainer(packed)
   doAssert unpacked.len == 2
   doAssert unpacked[0].msgId == 111'u64
+  doAssert unpacked[0].seqNo == 3'u32
   doAssert unpacked[0].body == m1
   doAssert unpacked[1].msgId == 222'u64
+  doAssert unpacked[1].seqNo == 5'u32
   doAssert unpacked[1].body == m2
 
   # 4) шифрование/расшифровка сообщения

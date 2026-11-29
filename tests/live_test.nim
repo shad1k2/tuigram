@@ -7,11 +7,13 @@
 ##
 ## Запуск: ./build/live_test
 
-import std/[strutils, os, tables, asyncdispatch]
+import std/[strutils, os, tables, asyncdispatch, options]
 import nimcrypto/sysrand
 import ../src/mtproto/client
+import ../src/mtproto/api
 import ../src/mtproto/schema/loader
 import ../src/mtproto/schema/serial
+import ../src/mtproto/schema/tlparser
 import ../src/mtproto/crypto/rsa
 import ../src/mtproto/endpoints
 
@@ -74,16 +76,74 @@ proc runLive() {.async.} =
   except CatchableError as e:
     check("req_pq_multi: " & e.msg, false)
 
-  # полное рукопожатие с RSA-ключом
+  # полное рукопожатие с RSA-ключом + зашифрованные RPC
   let keyDir = "src/mtproto/schema/rsa_keys"
   let rsaKeys = loadRsaKeysDir(keyDir)
   check("RSA-ключи загружены (" & $rsaKeys.len & ")", rsaKeys.len > 0)
   if rsaKeys.len > 0:
     var c2 = newClient(2, schema)
+    c2.apiId = if existsEnv("TUIGRAM_API_ID"): parseInt(getEnv("TUIGRAM_API_ID"))
+               else: 2040
     try:
       await c2.openLink(ip, port)
       let authKey = await c2.handshake(rsaKeys)
       check("auth_key получен (" & $authKey.len & " байт)", authKey.len == 256)
+
+      # --- зашифрованный RPC: help.getConfig ---
+      var w6: TlWriter
+      w6.writeConstructor 0xc4f9186b'u32   # help.getConfig
+      try:
+        let res = await c2.request(w6.buf, 20000)
+        var rr: TlReader
+        rr.buf = res
+        let rctor = rr.readConstructor()
+        let cfgId = schema.get("config").get.id
+        check("help.getConfig ответил (ctor=" & $rctor & ")", rctor == cfgId)
+        let cfg = schema.parseResponse(res)
+        check("config разобран по схеме", cfg != nil and cfg.ctorName == "config")
+        if cfg != nil and cfg.ctorName == "config":
+          echo "  config: date=", cfg.fieldInt("date"),
+               " dc_options=", cfg.fieldVec("dc_options").len,
+               " this_dc=", cfg.fieldInt("this_dc", -1)
+        check("server salt получен (" & $c2.session.salt & ")",
+              c2.session.salt != 0)
+      except RpcError as e:
+        check("help.getConfig: RPC " & $e.code & " " & e.error, false)
+      except CatchableError as e:
+        check("help.getConfig: " & e.msg, false)
+
+      # --- updates.getState: доказывает, что шифрование работает в обе стороны ---
+      var w7: TlWriter
+      w7.writeConstructor 0xedd4882a'u32   # updates.getState
+      try:
+        let res2 = await c2.request(w7.buf, 20000)
+        var r2: TlReader
+        r2.buf = res2
+        let stateId = schema.get("updates.state").get.id
+        check("updates.getState ответил (ctor=" & $r2.readConstructor() & ")",
+              true)
+        let st = schema.parseResponse(res2)
+        check("updates.state разобран", st != nil and st.ctorName == "updates.state")
+        if st != nil and st.ctorName == "updates.state":
+          echo "  state: pts=", st.fieldInt("pts"), " qts=", st.fieldInt("qts"),
+               " date=", st.fieldInt("date"), " seq=", st.fieldInt("seq")
+        discard stateId
+      except RpcError as e:
+        check("updates.getState: RPC " & $e.code & " " & e.error, false)
+      except CatchableError as e:
+        check("updates.getState: " & e.msg, false)
+
+      # --- rpc_error приходит как ошибка, а не как тело ответа ---
+      var w8: TlWriter
+      w8.writeConstructor schema.get("account.getPassword").get.id
+      try:
+        discard await c2.request(w8.buf, 20000)
+        check("account.getPassword без логина -> rpc_error", false)
+      except RpcError as e:
+        check("account.getPassword -> RpcError " & $e.code & " " & e.error,
+              e.code == 401)
+      except CatchableError as e:
+        check("account.getPassword: " & e.msg, false)
     except CatchableError as e:
       check("рукопожатие: " & e.msg, false)
 

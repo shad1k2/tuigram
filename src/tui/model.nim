@@ -17,6 +17,9 @@ type
     unread*: int
     pinned*: bool
     online*: bool
+    peerKind*: string        ## "user" | "chat" | "channel" — для MTProto
+    accessHash*: int64       ## нужен для InputPeer
+    topMessageId*: int64     ## id последнего сообщения (для истории)
 
   Message* = ref object
     id*: int64

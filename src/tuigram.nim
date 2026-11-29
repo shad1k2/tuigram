@@ -3,7 +3,7 @@
 ## Nim владеет main() и главным циклом; Scheme (встроенный libchicken)
 ## — слой плагинов: хоткеи, макросы, фильтры.
 
-import std/os
+import std/[os, asyncdispatch]
 import tui/app
 import scheme/bridge
 
@@ -40,8 +40,8 @@ proc main() =
     if plugins.len > 0:
       a.bridge.loadPluginDir(plugins)
 
-  a.boot()
-  a.run()
+  waitFor a.boot()
+  waitFor a.run()
   a.shutdown()
 
 when isMainModule:

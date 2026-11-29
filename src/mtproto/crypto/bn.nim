@@ -33,6 +33,12 @@ proc bnMod*(r, a, m: Bn, ctx: BnCtx): cint {.
 
 proc bnCmp*(a, b: Bn): cint {.importc: "BN_cmp", header: "<openssl/bn.h>".}
 
+proc bnAdd*(r, a, b: Bn): cint {.
+    importc: "BN_add", header: "<openssl/bn.h>".}
+
+proc bnModSub*(r, a, b, m: Bn, ctx: BnCtx): cint {.
+    importc: "BN_mod_sub", header: "<openssl/bn.h>".}
+
 # ---------- Nim-обёртки ----------
 
 proc fromBytes*(data: openArray[byte]): Bn =
@@ -101,3 +107,17 @@ proc toU64*(a: Bn): uint64 =
 
 proc mulMod*(a, b, m: Bn): Bn =
   (a.mul b) mod m
+
+proc add*(a, b: Bn): Bn =
+  ## a + b
+  result = bnNew()
+  if bnAdd(result, a, b) != 1:
+    raise newException(CatchableError, "BN_add failed")
+
+proc subMod*(a, b, m: Bn): Bn =
+  ## (a - b) mod m
+  let ctx = bnCtxNew()
+  defer: bnCtxFree(ctx)
+  result = bnNew()
+  if bnModSub(result, a, b, m, ctx) != 1:
+    raise newException(CatchableError, "BN_mod_sub failed")
