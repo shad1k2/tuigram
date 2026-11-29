@@ -5,9 +5,25 @@ nimcache/
 tuigram.conf
 tmp/
 
-# скомпилированные бинарники модулей ( nim c src/... )
+# скомпилированные бинарники рядом с исходниками (nim c src/...)
+src/tuigram
+src/tui/app
+src/scheme/bridge
+src/mtproto/api
+src/mtproto/client
+src/mtproto/config
+src/mtproto/conn
+src/mtproto/endpoints
+src/mtproto/obfuscated
 src/mtproto/secure
+src/mtproto/session
+src/mtproto/transport
+src/mtproto/wsproxy
+src/mtproto/auth
+src/mtproto/crypto/bn
 src/mtproto/crypto/ige
+src/mtproto/crypto/rsa
+src/mtproto/schema/loader
 src/mtproto/schema/serial
 src/mtproto/schema/tlparser
-src/scheme/bridge
+src/mtproto/schema/api

@@ -17,11 +17,9 @@ Telegram-клиент для терминала: **Nim + Chicken Scheme**.
 │  Scheme-рантайм (libchicken, встроен)   │
 │  CHICKEN_eval_string — синхронные вызовы│
 ├─────────────────────────────────────────┤
-│  MTProto core (Nim)                     │
-│  abridged transport ◄─► TCP или WSS     │
-│  (tg-ws-proxy Cloudflare Worker —       │
-│   обход блокировок: TLS к Cloudflare,   │
-│   дальше raw TCP к DC)                  │
+│  MTProto 2.0 (Nim)                      │
+│  intermediate transport (+ обфускация)  │
+│  TCP ──► DC  |  WSS-прокси (в планах)   │
 └─────────────────────────────────────────┘
 ```
 
@@ -31,6 +29,7 @@ Telegram-клиент для терминала: **Nim + Chicken Scheme**.
 |------|------|-------|
 | Ядро, TUI, MTProto | Nim | скорость C, маленький бинарник |
 | Скрипты/конфиг | Chicken Scheme | встроен в бинарник как libchicken |
+| Крипто | OpenSSL (libcrypto) + nimcrypto | RSA, DH, AES-IGE, SHA |
 
 ## Структура
 
@@ -53,25 +52,43 @@ tuigram/
 │   └── mtproto/          # сетевой слой
 │       ├── config.nim    # api_id/hash, транспорт (direct / ws-proxy)
 │       ├── endpoints.nim # адреса продовых DC
-│       ├── transport.nim # abridged-кодек кадров
+│       ├── transport.nim # кодек кадров (abridged / intermediate)
+│       ├── obfuscated.nim# обфускация AES-256-CTR (обход DPI)
 │       ├── conn.nim      # менеджер соединения
+│       ├── client.nim    # MTProto: рукопожатие auth_key + RPC
+│       ├── session.nim   # msg_id/seq_no, контейнеры, msg_key
+│       ├── secure.nim    # MTProto 2.0 конверт (AES-IGE)
+│       ├── api.nim       # сборка вызовов API по TL-схеме
 │       ├── wsproxy.nim   # MTProto поверх WSS (tg-ws-proxy)
-│       └── auth.nim      # DH-рукопожатие → auth_key
+│       ├── crypto/       # bn (OpenSSL BIGNUM), ige, rsa
+│       └── schema/       # парсер TL, serial, api.tl, rsa_keys/
 ├── scripts/
 │   └── user.scm          # пользовательские макросы/хоткеи
 ├── plugins/              # дополнительные плагины (*.scm, по алфавиту)
-└── tests/                # тесты: sexp / model / bridge + pty-драйвер TUI
+└── tests/                # unit-тесты + live_test (реальная сеть) + pty-драйвер
 ```
 
 ## Сборка и запуск
 
-Нужно: `nim`, `libchicken-dev` (Chicken Scheme), `make`.
+Нужно: `nim >= 2.0`, `libchicken-dev` (Chicken Scheme), `libssl-dev`,
+`make`.
 
 ```sh
 make        # build/tuigram
 make run    # собрать и запустить
-make test   # тесты (sexp, model, bridge)
+make test   # юнит-тесты (без сети)
 ```
+
+Живой тест MTProto (реальная сеть до DC2 — рукопожатие auth_key):
+
+```sh
+nim c --hints:off --outdir:build -o:build/live_test -d:release --path:src tests/live_test.nim
+./build/live_test
+```
+
+> Telegram ограничивает создание новых auth_key с одного IP: при частых
+> прогонах сервер может ответить `-404` или молча закрыть соединение.
+> Подождите пару минут и повторите.
 
 Chicken подключается как библиотека (`-lchicken`), поэтому плагины
 `.scm` выполняются прямо в рантайме: изменение плагина не требует
@@ -142,12 +159,11 @@ Chicken подключается как библиотека (`-lchicken`), по
 
 ## Сеть и обход блокировок
 
-Два транспорта, переключаются в `tuigram.conf`:
-
-| transport | Как работает |
-|-----------|--------------|
-| `direct` (по умолч.) | abridged MTProto напрямую TCP к DC |
-| `ws-proxy` | тот же abridged, но внутри WSS-фреймов через наш Cloudflare Worker (tg-ws-proxy) — для сетей, где Telegram режут |
+| transport | Состояние | Как работает |
+|-----------|-----------|--------------|
+| `direct` | ✅ работает | intermediate-кадры напрямую TCP к DC |
+| `obfuscated` | ✅ работает | тот же TCP, но поток шифруется AES-256-CTR (обфускация MTProto) |
+| `ws-proxy` | 🟡 только `ws://` | MTProto внутри WebSocket через Cloudflare Worker; `wss://` ждёт TLS |
 
 `tuigram.conf`:
 
@@ -161,16 +177,36 @@ dc = 2
 (`api_id`/`api_hash` берутся на my.telegram.org; WS-воркер можно
 поднять из проекта tg-ws-proxy, эндпоинт нужно расшарить query-параметром dc.)
 
+## Что уже работает / что нет
+
+Проверено запуском, а не «на бумаге»:
+
+- ✅ TUI рисуется в реальном терминале (pty-драйвер `tests/tui_drive.py`);
+- ✅ Scheme-плагины: встроенный libchicken, хуки, `:reload`;
+- ✅ TL-слой: `api.tl` (3000+ строк) парсится, `buildCall` собирает вызовы;
+- ✅ обфускация транспорта (round-trip + живой `req_pq_multi` через неё);
+- ✅ **полное рукопожатие MTProto до `auth_key` (256 байт)** на реальном DC2,
+  с проверкой `new_nonce_hash` (доказывает совпадение ключа с серверным);
+- ✅ официальные RSA-ключи Telegram (актуальные, не «старые»);
+- 🟡 MTProto 2.0 конверт (`secure.nim`) реализован по спеке, но ещё не
+  проверен живым обменом после авторизации;
+- ❌ TUI пока показывает демо-данные: `client.nim` к модели не подключён;
+- ❌ логин (номер → код → 2FA) и загрузка диалогов ещё не сделаны;
+- ❌ TLS для `wss://` (в сборке Nim 2.2 нет `std/ssl`).
+
 ## Планы
 
 - [x] Скелет TUI (список чатов + окно сообщений + ввод)
-- [x] Встроенный Chicken: eval схемок через `CHICKEN_eval_string`
+- [x] Встроенный Chicken: eval схемок через `C_default_5fstub_toplevel`
 - [x] REPL-команда внутри клиента: `:scheme (+ 1 2)`
 - [x] Реестр хуков плагинов: `on-boot / on-key / on-message / on-command`
 - [x] Hot-reload плагинов: `:reload`
-- [ ] Парсер TL-схемы → генерация Nim-типов
-- [ ] MTProto-авторизация (номер телефона / код)
-- [ ] Приём сообщений из MTProto в модель
-- [ ] Ghost mode: не слать `readHistory` / `setTyping` / `updateStatus` (как у Extergram)
-- [ ] Кэш отредактированных/удалённых сообщений локально
+- [x] Парсер TL-схемы + сборка вызовов API
+- [x] Транспорт: intermediate + обфускация AES-CTR
+- [x] MTProto: рукопожатие auth_key (проверено на живом DC)
+- [ ] MTProto: зашифрованные RPC-запросы (проверить конверт вживую)
+- [ ] Авторизация: номер телефона / код / 2FA
+- [ ] Приём сообщений из MTProto в модель, реальные диалоги
+- [ ] Ghost mode: не слать `readHistory` / `setTyping` / `updateStatus`
+- [ ] TLS для `wss://` (tg-ws-proxy)
 - [ ] Фильтры чатов через Scheme-хуки

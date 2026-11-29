@@ -15,7 +15,7 @@ TARGET    = build/tuigram
 # в src/scheme/bridge.nim), нужен только сам libchicken.
 LDFLAGS   ?= -lchicken
 
-.PHONY: all run clean test schema
+.PHONY: all run clean test live schema
 
 all: $(TARGET)
 
@@ -38,12 +38,20 @@ test: $(TARGET)
 	$(NIM) c --hints:off --outdir:build -o:build/tlparser_test tests/tlparser_test.nim
 	./build/tlparser_test
 
-# скачиваем canonical TL-схему (MTProto layer) из TDLib
+# Живой тест: реальная сеть до DC2 (обфускация + рукопожатие auth_key).
+# Telegram троттлит создание ключей с одного IP — при -404 подожди пару минут.
+live:
+	mkdir -p build
+	$(NIM) c --hints:off --outdir:build -o:build/live_test -d:release --path:src tests/live_test.nim
+	./build/live_test
+
+# скачиваем TL-схемы: API (методы) и MTProto (сервисный слой)
 schema:
 	mkdir -p src/mtproto/schema
 	curl -sL --retry 3 -o src/mtproto/schema/api.tl \
 		https://raw.githubusercontent.com/tdlib/td/master/td/generate/scheme/telegram_api.tl
-	@echo "api.tl скачан: $$(wc -l < src/mtproto/schema/api.tl) строк"
+	@echo "api.tl: $$(wc -l < src/mtproto/schema/api.tl) строк"
+	@echo "mtproto.tl лежит в репозитории (core.telegram.org/schema/mtproto)"
 
 clean:
 	rm -rf build

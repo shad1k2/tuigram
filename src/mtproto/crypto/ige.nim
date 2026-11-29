@@ -11,12 +11,24 @@ import nimcrypto/rijndael
 proc aesEcbEncryptBlock*(key: openArray[byte], block16: openArray[byte]): array[16, byte] =
   var ctx: rijndael.aes256
   ctx.init(key)
-  ctx.encrypt(block16, result)
+  var src = newSeq[byte](16)
+  for i in 0 ..< 16:
+    src[i] = block16[i]
+  var dst = newSeq[byte](16)
+  ctx.encrypt(src, dst)
+  for i in 0 ..< 16:
+    result[i] = dst[i]
 
 proc aesEcbDecryptBlock*(key: openArray[byte], block16: openArray[byte]): array[16, byte] =
   var ctx: rijndael.aes256
   ctx.init(key)
-  ctx.decrypt(block16, result)
+  var src = newSeq[byte](16)
+  for i in 0 ..< 16:
+    src[i] = block16[i]
+  var dst = newSeq[byte](16)
+  ctx.decrypt(src, dst)
+  for i in 0 ..< 16:
+    result[i] = dst[i]
 
 proc igeEncrypt*(key: openArray[byte], iv: openArray[byte], data: var seq[byte]) =
   doAssert data.len mod 16 == 0, "IGE: длина должна быть кратна 16"

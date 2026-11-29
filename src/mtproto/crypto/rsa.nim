@@ -10,7 +10,7 @@
 
 {.passL: "-lcrypto".}
 
-import std/[os, strutils, base64, sequtils]
+import std/[os, strutils, base64, sequtils, algorithm]
 import nimcrypto/[sha, sysrand]
 import bn
 
@@ -31,10 +31,10 @@ proc bioNewMemBuf(buf: ptr byte, len: cint): Bio {.
     importc: "BIO_new_mem_buf", header: "<openssl/bio.h>".}
 proc bioFreeAll(b: Bio) {.importc: "BIO_free_all", header: "<openssl/bio.h>".}
 
-proc pemReadRsaPublicKey(bp: Bio, x: ptr Rsa, cb: pointer, u: pointer): Rsa {.
+proc pemReadRsaPublicKey(bp: Bio, x: pointer, cb: pointer, u: pointer): Rsa {.
     importc: "PEM_read_bio_RSAPublicKey", header: "<openssl/pem.h>".}
 
-proc rsaGet0(r: Rsa, nOut: ptr Bn, eOut: ptr Bn) {.
+proc rsaGet0(r: Rsa, nOut: pointer, eOut: pointer, dOut: pointer) {.
     importc: "RSA_get0_key", header: "<openssl/rsa.h>".}
 
 proc i2dRsaPublicKey(r: Rsa, outp: ptr ptr byte): cint {.
@@ -54,6 +54,38 @@ proc fingerprintOf(der: seq[byte]): array[8, byte] =
   for i in 0 ..< 8:
     result[i] = h.data[i + 12]
 
+proc tlWriteString(buf: var seq[byte], s: seq[byte]) =
+  ## TL-строка: 1 байт длины (или 254 + 3 байта) + данные + паддинг.
+  let n = s.len
+  var prefixLen = 1
+  if n < 254:
+    buf.add n.byte
+  else:
+    buf.add 254.byte
+    buf.add (n and 0xff).byte
+    buf.add ((n shr 8) and 0xff).byte
+    buf.add ((n shr 16) and 0xff).byte
+    prefixLen = 4
+  buf.add s
+  let pad = (4 - ((n + prefixLen) mod 4)) mod 4
+  for i in 0 ..< pad:
+    buf.add 0'u8
+
+proc tlRsaPublicKey*(n, e: seq[byte]): seq[byte] =
+  ## TL-сериализация rsa_public_key (n:string e:string) — именно она
+  ## хешируется при вычислении fingerprint (как в tdlib: RSA::get_fingerprint).
+  result = @[0x06'u8, 0xf9'u8, 0xe0'u8, 0xb9'u8]   # rsa_public_key, LE
+  result.tlWriteString(n)
+  result.tlWriteString(e)
+
+proc bnToBytes*(a: Bn): seq[byte] =
+  ## BIGNUM → минимальное представление без ведущих нулей.
+  let n = bnNumBytes(a).int
+  if n <= 0:
+    return @[]
+  result = newSeq[byte](n)
+  discard bn2bin(a, addr result[0])
+
 proc loadRsaKeyPem*(pem: string): RsaKey =
   ## Ключ приходит в PKCS#1 PEM ("-----BEGIN RSA PUBLIC KEY-----")
   let bio = bioNewMemBuf(cast[ptr byte](unsafeAddr pem[0]), pem.len.cint)
@@ -61,21 +93,33 @@ proc loadRsaKeyPem*(pem: string): RsaKey =
   let r = pemReadRsaPublicKey(bio, nil, nil, nil)
   if cast[pointer](r) == nil:
     raise newException(RsaError, "не удалось распарсить PEM RSA-ключа")
-  let der = derOf(r)
-  result = RsaKey(rsa: r, fingerprint: fingerprintOf(der))
-  var nPtr, ePtr: Bn
-  rsaGet0(r, addr nPtr, addr ePtr)
+  var nPtr, ePtr, dPtr: Bn
+  rsaGet0(r, cast[pointer](addr nPtr), cast[pointer](addr ePtr),
+          cast[pointer](addr dPtr))
   result.n = nPtr
   result.e = ePtr
+  # fingerprint = SHA1(TL(n) ++ TL(e))[12:20]  (последние 8 байт)
+  # ВНИМАНИЕ: конструктор в хеш НЕ входит.
+  var tlKey: seq[byte] = @[]
+  tlKey.tlWriteString(bnToBytes(nPtr))
+  tlKey.tlWriteString(bnToBytes(ePtr))
+  let h = sha1.digest(tlKey)
+  for i in 0 ..< 8:
+    result.fingerprint[i] = h.data[i + 12]
 
 proc loadRsaKeysDir*(dir: string): seq[RsaKey] =
-  ## schema/rsa_keys/*.pem — официальные ключи Telegram
+  ## schema/rsa_keys/*.pem (или *.pub) — официальные ключи Telegram
   if dirExists dir:
-    for f in walkFiles(dir & "/*.pem"):
+    var files: seq[string] = @[]
+    for ext in ["*.pem", "*.pub"]:
+      for f in walkFiles(dir & "/" & ext):
+        files.add f
+    files.sort()
+    for f in files:
       try:
         result.add loadRsaKeyPem(readFile(f))
-      except CatchableError:
-        discard
+      except CatchableError as e:
+        stderr.writeLine("rsa: не удалось загрузить " & f & ": " & e.msg)
 
 proc hasFingerprint*(key: RsaKey, fp: openArray[byte]): bool =
   for i in 0 ..< 8:

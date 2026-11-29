@@ -84,15 +84,19 @@ proc isZero*(a: Bn): bool =
   bnNumBytes(a) == 0
 
 proc fromU64*(v: uint64): Bn =
+  ## uint64 → BIGNUM. ВАЖНО: fromBytes ждёт big-endian, поэтому
+  ## нельзя copyMem напрямую (на x86 это little-endian память).
   var buf: array[8, byte]
-  copyMem(addr buf[0], unsafeAddr v, 8)
+  for i in 0 ..< 8:
+    buf[i] = ((v shr (8 * (7 - i))) and 0xff).byte
   fromBytes(buf)
 
 proc toU64*(a: Bn): uint64 =
   doAssert bnNumBytes(a) <= 8
   let bytes = toBytes(a, 8)
   var v: uint64
-  copyMem(addr v, unsafeAddr bytes[0], 8)
+  for b in bytes:
+    v = (v shl 8) or uint64(b)
   v
 
 proc mulMod*(a, b, m: Bn): Bn =

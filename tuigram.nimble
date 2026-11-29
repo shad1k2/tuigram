@@ -12,5 +12,7 @@ bin           = @["tuigram"]
 
 requires "nim >= 2.0.0"
 requires "nimcrypto >= 0.2.0"   # sha/aes для MTProto
-requires "ws >= 0.5.0"          # WSS-клиент для tg-ws-proxy
-# позже: "bignum" — для DH-математики (g^b mod p)
+
+# Системные зависимости (не nimble-пакеты):
+#   libchicken-dev  — встроенный интерпретатор Scheme (-lchicken)
+#   libssl-dev      — OpenSSL BIGNUM/AES/SHA (-lcrypto)
