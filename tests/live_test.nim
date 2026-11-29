@@ -129,7 +129,9 @@ proc runLive() {.async.} =
                " date=", st.fieldInt("date"), " seq=", st.fieldInt("seq")
         discard stateId
       except RpcError as e:
-        check("updates.getState: RPC " & $e.code & " " & e.error, false)
+        # до логина updates.getState обязан вернуть 401 — это успех
+        check("updates.getState: RPC " & $e.code & " " & e.error,
+              e.code == 401)
       except CatchableError as e:
         check("updates.getState: " & e.msg, false)
 
