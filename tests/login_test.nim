@@ -4,6 +4,9 @@
 ##   ./build/login
 ##     -> спросит телефон, отправит код, спросит код, при 2FA — пароль.
 ##
+## Если код не приходит — вход по QR (сканировать с телефона):
+##   ./build/login qr
+##
 ## Скриптом (состояние между запусками в /tmp/opencode/login_state.json):
 ##   ./build/login send +79991234567
 ##   ./build/login code 12345
@@ -14,7 +17,8 @@
 ## auth_key — из TUIGRAM_SESSION (по умолчанию ~/.config/tuigram/session.json),
 ## при отсутствии создаётся рукопожатием и сохраняется туда же.
 
-import std/[os, strutils, asyncdispatch, asyncnet, json, options]
+import std/[os, osproc, strutils, asyncdispatch, asyncnet, json, options,
+            base64, times]
 import ../src/mtproto/client
 import ../src/mtproto/api
 import ../src/mtproto/config
@@ -67,6 +71,32 @@ proc prompt(text: string): string =
     stdin.readLine().strip()
   except IOError, EOFError:
     ""
+
+proc base64url(data: string): string =
+  ## base64url без паддинга — так токен кодируется в tg://login?token=…
+  result = base64.encode(data)
+  result = result.replace('+', '-').replace('/', '_')
+  while result.len > 0 and result[^1] == '=':
+    result.setLen(result.len - 1)
+
+proc printQr(url: string) =
+  ## QR в терминале, если есть qrencode; иначе просто ссылка.
+  let (outp, code) = execCmdEx("qrencode -t ANSIUTF8 " & quoteShell(url))
+  if code == 0 and outp.len > 0:
+    stdout.write outp
+    stdout.flushFile()
+  else:
+    echo "(qrencode не установлен — открой ссылку выше на телефоне)"
+
+proc exportToken(c: Client, schema: TlSchema, cfg: AppConfig):
+    Future[TlValue] {.async.} =
+  let body = schema.buildNamed("auth.exportLoginToken", [
+    ("api_id", newInt(cfg.apiId.int64)),
+    ("api_hash", newStr(cfg.apiHash)),
+    ("except_ids", newVector(newSeq[TlValue]())),
+  ])
+  let res = await c.request(body, 30000)
+  result = schema.parseResponse(res)
 
 proc connect(schema: TlSchema, dc, apiId: int):
     Future[tuple[c: Client, key: seq[byte]]] {.async.} =
@@ -161,6 +191,53 @@ proc run() {.async.} =
               elif paramCount() > 1: paramStr(2)
               else: ""
     case cmd
+    of "qr":
+      var lastToken = ""
+      let deadline = epochTime() + 180
+      while epochTime() < deadline:
+        try:
+          let v = await exportToken(c, schema, cfg)
+          case v.ctorName
+          of "auth.loginToken":
+            let tok = v.fieldStr("token")
+            if tok.len > 0 and tok != lastToken:
+              lastToken = tok
+              let url = "tg://login?token=" & base64url(tok)
+              echo ""
+              echo "Сканируй QR в Telegram: Настройки → Устройства → Подключить устройство"
+              printQr(url)
+              echo "или открой на телефоне: " & url
+          of "auth.loginTokenSuccess":
+            let auth = v.field("authorization")
+            let u = if auth != nil: auth.field("user") else: nil
+            saveUser(u, "")
+            removeFile(statePath)
+            if u != nil:
+              reportUser(u)
+            else:
+              echo "ГОТОВО: вошли (QR)"
+            return
+          of "auth.loginTokenMigrateTo":
+            echo "нужна миграция на другой DC — пока не поддерживается"
+            return
+          else:
+            echo "неожиданный ответ: " & v.ctorName
+            return
+        except RpcError as e:
+          if e.error == "SESSION_PASSWORD_NEEDED":
+            let pw = prompt("Включён 2FA. Облачный пароль: ")
+            let r = await c.checkPassword(schema, pw)
+            if r.state == lsAuthorized:
+              saveUser(r.user, "")
+              reportUser(r.user)
+            else:
+              echo "пароль не подошёл"
+            return
+          else:
+            echo "Telegram: RPC " & $e.code & " " & e.error
+            return
+        await sleepAsync(3000)
+      echo "время на QR истекло — запусти ./build/login qr ещё раз"
     of "send":
       if arg.len == 0:
         echo "телефон не задан: ./build/login send +79991234567"

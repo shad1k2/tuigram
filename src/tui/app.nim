@@ -111,12 +111,16 @@ proc loadDialogs(a: App) {.async.} =
     a.state.status = "диалогов: " & $ds.len
   except RpcError as e:
     a.state.status = "диалоги: RPC " & $e.code & " " & e.error
+    if e.code == 401:
+      a.authed = false
+      a.state.status = "сессия недействительна (401) — :login <телефон>"
   except CatchableError as e:
     a.state.status = "диалоги: " & e.msg
 
 proc connectNet(a: App) {.async.} =
   ## Подключение к DC: либо по сохранённому auth_key, либо рукопожатие.
   a.netErr = ""
+  a.authed = false
   try:
     a.cfg = loadAppConfig()
     let dir = findSchemaDir()
@@ -245,9 +249,13 @@ proc sendMessageNet(a: App, chat: Chat, text: string) {.async.} =
     a.state.addMessage(m)
     a.state.status = "отправлено"
   except RpcError as e:
-    a.state.status = "отправка: RPC " & $e.code & " " & e.error
+    if e.code == 401:
+      a.authed = false
+      a.setStatus("сессия недействительна (401) — :login <телефон>")
+    else:
+      a.setStatus("отправка: RPC " & $e.code & " " & e.error)
   except CatchableError as e:
-    a.state.status = "отправка: " & e.msg
+    a.setStatus("отправка: " & e.msg)
 
 proc loadHistoryNet(a: App, chat: Chat) {.async.} =
   try:

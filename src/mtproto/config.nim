@@ -19,6 +19,12 @@ type
     systemVersion*: string
     appVersion*: string
 
+const
+  ## Публичные ключи официального Telegram Desktop: их можно использовать,
+  ## чтобы войти без собственных api_id/api_hash (только телефон + код).
+  defaultApiId* = 2040
+  defaultApiHash* = "b18441a1ff607e10a989891a5462e627"
+
 proc loadAppConfig*(): AppConfig =
   result.dcId = 2 # Амстердам — привычный дефолт
   result.transport = tkDirectTcp
@@ -55,6 +61,12 @@ proc loadAppConfig*(): AppConfig =
         if result.wsProxyUrl.len > 0:
           result.transport = tkWsProxy
       if section.hasKey("dc"): result.dcId = section["dc"].parseInt
+
+  # Нет своих ключей (или hash битый/короткий) — берём публичную пару
+  # Telegram Desktop, чтобы вход работал «из коробки», без api_hash.
+  if result.apiId <= 0 or result.apiHash.len < 32:
+    result.apiId = defaultApiId
+    result.apiHash = defaultApiHash
 
 proc validate*(c: AppConfig): seq[string] =
   ## Возвращает список ошибок (пустой = ок).
