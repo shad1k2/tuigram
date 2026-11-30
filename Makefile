@@ -38,6 +38,11 @@ test: $(TARGET)
 	$(NIM) c --hints:off --outdir:build -o:build/tlparser_test tests/tlparser_test.nim
 	./build/tlparser_test
 
+# Интерактивный вход без TUI: ./build/login
+login:
+	mkdir -p build
+	$(NIM) c --hints:off --outdir:build -o:build/login tests/login_test.nim
+
 # Живой тест: реальная сеть до DC2 (обфускация + рукопожатие auth_key).
 # Telegram троттлит создание ключей с одного IP — при -404 подожди пару минут.
 live:
