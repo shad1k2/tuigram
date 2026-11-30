@@ -84,12 +84,26 @@ proc run() {.async.} =
     if r.state == lsCodeSent:
       saveState(arg, r.phoneCodeHash, "code")
       echo "код отправлен (" & r.codeType & "), телефон: " & arg
+      if r.timeout > 0:
+        echo "timeout: " & $r.timeout & " c"
       echo "следующий шаг: ./build/login_test code <цифры из SMS>"
     elif r.state == lsPasswordNeeded:
       saveState(arg, "", "password")
       echo "нужен облачный пароль: ./build/login_test password <текст>"
     elif r.state == lsAuthorized:
       echo "уже авторизованы"
+  of "resend":
+    let st = loadState()
+    if st.hash.len == 0:
+      echo "код не запрашивался (state пуст)"
+      quit(1)
+    let body = schema.buildNamed("auth.resendCode", [
+      ("phone_number", newStr(st.phone)),
+      ("phone_code_hash", newStr(st.hash)),
+    ])
+    let res = await c.request(body, 30000)
+    let v = schema.parseResponse(res)
+    echo "resend: " & (if v != nil: v.ctorName else: "?")
   of "code":
     let st = loadState()
     if st.hash.len == 0:

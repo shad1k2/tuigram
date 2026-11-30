@@ -34,6 +34,7 @@ type
     cfg*: AppConfig
     netReady*: bool          ## auth_key есть, соединение открыто
     authed*: bool            ## пользователь авторизован
+    netErr*: string           ## последняя ошибка соединения (для :login)
     loginPhone*: string
     loginHash*: string
     loginStage*: LoginStage
@@ -41,6 +42,28 @@ type
 proc runCommand(a: App, cmd: string) {.async.}
 
 proc current*(a: App): AppState {.inline.} = a.state
+
+proc setStatus(a: App, msg: string) =
+  ## Обновляет строку статуса и сразу перерисовывает (если экран готов).
+  a.state.status = msg
+  if a.term.rows > 0:
+    a.state.render(a.term)
+
+proc closeSock(a: App) =
+  if a.client != nil and a.client.sock != nil:
+    try: a.client.sock.close()
+    except CatchableError: discard
+  a.client = nil
+  a.netReady = false
+
+proc within[T](a: App, fut: Future[T], ms: int, what: string): Future[bool] {.async.} =
+  ## Ждёт future не дольше ms; при таймауте рвёт сокет и пишет статус.
+  if await withTimeout(fut, ms):
+    return true
+  a.closeSock()
+  a.netErr = "таймаут: " & what
+  a.setStatus("сеть: " & a.netErr)
+  false
 
 proc newApp*(): App =
   new result
@@ -93,11 +116,13 @@ proc loadDialogs(a: App) {.async.} =
 
 proc connectNet(a: App) {.async.} =
   ## Подключение к DC: либо по сохранённому auth_key, либо рукопожатие.
+  a.netErr = ""
   try:
     a.cfg = loadAppConfig()
     let dir = findSchemaDir()
     if dir.len == 0:
-      a.state.status = "TL-схема не найдена (make schema)"
+      a.netErr = "TL-схема не найдена (make schema)"
+      a.setStatus("сеть: " & a.netErr)
       return
     a.schema = loadSchema(dir / "api.tl", dir / "mtproto.tl")
     let saved = loadAuth()
@@ -110,21 +135,30 @@ proc connectNet(a: App) {.async.} =
     a.client.appVersion = a.cfg.appVersion
     if a.schema.layer.isSome:
       a.client.layer = a.schema.layer.get
+    a.setStatus("подключаюсь к DC" & $dc.int & " (" & ip & ":" & $port & ")…")
     if saved.hasAuth:
-      await a.client.openAuthorized(ip, port, saved.authKey)
+      if not await a.within(a.client.openAuthorized(ip, port, saved.authKey),
+                            12000, "TCP до DC" & $dc.int):
+        return
       a.netReady = true
-      a.state.status = "подключено к DC" & $dc.int & ", загружаю диалоги…"
+      a.setStatus("подключено к DC" & $dc.int & ", загружаю диалоги…")
       await a.loadDialogs()
     else:
-      await a.client.openLink(ip, port)
-      a.state.status = "рукопожатие auth_key…"
+      if not await a.within(a.client.openLink(ip, port),
+                            12000, "TCP до DC" & $dc.int & " — порт 443 заблокирован?"):
+        return
+      a.setStatus("рукопожатие auth_key…")
       let keys = loadRsaKeysDir(dir / "rsa_keys")
-      let authKey = await a.client.handshake(keys)
+      let hf = a.client.handshake(keys)
+      if not await a.within(hf, 60000, "рукопожатие auth_key"):
+        return
+      let authKey = await hf
       saveAuth(AuthSession(dc: dc.int, authKey: authKey))
       a.netReady = true
-      a.state.status = "auth_key получен; :login +79991234567"
+      a.setStatus("auth_key получен; :login +79991234567")
   except CatchableError as e:
-    a.state.status = "сеть: " & e.msg
+    a.netErr = e.msg
+    a.setStatus("сеть: " & e.msg)
 
 proc doSendCode(a: App, phone: string) {.async.} =
   try:
@@ -133,24 +167,25 @@ proc doSendCode(a: App, phone: string) {.async.} =
       a.state.status = errs[0]
       return
     a.loginPhone = phone
+    a.setStatus("отправляю код на " & phone & "…")
     let r = await a.client.sendCode(a.schema, a.cfg.apiId, a.cfg.apiHash, phone)
     case r.state
     of lsCodeSent:
       a.loginHash = r.phoneCodeHash
       a.loginStage = lgWaitCode
-      a.state.status = "код отправлен (" & r.codeType & ") — :code 12345"
+      a.setStatus("код отправлен (" & r.codeType & ") — :code 12345")
     of lsAuthorized:
       a.loginStage = lgNone
       a.authed = true
-      a.state.status = "вошли без кода"
+      a.setStatus("вошли без кода")
       await a.loadDialogs()
     of lsPasswordNeeded:
       a.loginStage = lgWaitPassword
-      a.state.status = "нужен облачный пароль: :password <текст>"
+      a.setStatus("нужен облачный пароль: :password <текст>")
   except RpcError as e:
-    a.state.status = "sendCode: RPC " & $e.code & " " & e.error
+    a.setStatus("sendCode: RPC " & $e.code & " " & e.error)
   except CatchableError as e:
-    a.state.status = "sendCode: " & e.msg
+    a.setStatus("sendCode: " & e.msg)
 
 proc saveUser(a: App, user: TlValue) =
   var s = loadAuth()
@@ -164,43 +199,46 @@ proc saveUser(a: App, user: TlValue) =
 
 proc doSignIn(a: App, code: string) {.async.} =
   try:
+    a.setStatus("проверяю код…")
     let r = await a.client.signIn(a.schema, a.loginPhone, a.loginHash, code)
     case r.state
     of lsAuthorized:
       a.loginStage = lgNone
       a.authed = true
       a.saveUser(r.user)
-      a.state.status = "вошли как " &
-        (if r.user != nil: r.user.fieldStr("first_name", "user") else: "user")
+      a.setStatus("вошли как " &
+        (if r.user != nil: r.user.fieldStr("first_name", "user") else: "user"))
       await a.loadDialogs()
     of lsPasswordNeeded:
       a.loginStage = lgWaitPassword
-      a.state.status = "включён 2FA: :password <текст>"
+      a.setStatus("включён 2FA: :password <текст>")
     of lsCodeSent:
       discard
   except RpcError as e:
-    a.state.status = "signIn: RPC " & $e.code & " " & e.error
+    a.setStatus("signIn: RPC " & $e.code & " " & e.error)
   except CatchableError as e:
-    a.state.status = "signIn: " & e.msg
+    a.setStatus("signIn: " & e.msg)
 
 proc doCheckPassword(a: App, password: string) {.async.} =
   try:
+    a.setStatus("проверяю облачный пароль…")
     let r = await a.client.checkPassword(a.schema, password)
     if r.state == lsAuthorized:
       a.loginStage = lgNone
       a.authed = true
       a.saveUser(r.user)
-      a.state.status = "2FA пройден"
+      a.setStatus("2FA пройден")
       await a.loadDialogs()
   except RpcError as e:
-    a.state.status = "2FA: RPC " & $e.code & " " & e.error
+    a.setStatus("2FA: RPC " & $e.code & " " & e.error)
   except CatchableError as e:
-    a.state.status = "2FA: " & e.msg
+    a.setStatus("2FA: " & e.msg)
 
 proc sendMessageNet(a: App, chat: Chat, text: string) {.async.} =
   try:
     let peer = PeerRef(kind: chat.peerKind, id: chat.id,
                        accessHash: chat.accessHash)
+    a.setStatus("отправляю…")
     discard await a.client.sendText(a.schema, peer, text)
     let m = newMessage(chat.id, "me", text, true)
     m.ts = getTime().toUnix
@@ -215,6 +253,7 @@ proc loadHistoryNet(a: App, chat: Chat) {.async.} =
   try:
     let peer = PeerRef(kind: chat.peerKind, id: chat.id,
                        accessHash: chat.accessHash)
+    a.setStatus("загружаю историю: " & chat.title & "…")
     let hs = await a.client.getHistory(a.schema, peer, 50)
     # заменяем сообщения этого чата свежими
     var kept: seq[Message] = @[]
@@ -450,12 +489,12 @@ proc runCommand(a: App, cmd: string) {.async.} =
     if rest.len == 0:
       a.state.status = ":login +79991234567 (номер в международном формате)"
     else:
-      if a.client == nil:
+      if a.client == nil or not a.netReady:
         await a.connectNet()
       if a.client != nil and a.netReady:
         await a.doSendCode(rest)
-      elif a.state.status.len == 0:
-        a.state.status = "нет соединения с DC"
+      elif a.netErr.len == 0:
+        a.setStatus("нет соединения с DC — :reconnect")
   of "code":
     if a.loginStage != lgWaitCode:
       a.state.status = "код не запрашивался — сначала :login <телефон>"
@@ -495,11 +534,8 @@ proc runCommand(a: App, cmd: string) {.async.} =
     let api = if a.cfg.apiId > 0: "api_id ok" else: "api_id НЕ задан"
     a.state.status = net & "; " & auth & stage & "; " & api
   of "reconnect":
-    if a.client != nil and a.client.sock != nil:
-      try: a.client.sock.close()
-      except CatchableError: discard
-    a.client = nil
-    a.netReady = false
+    a.closeSock()
+    a.setStatus("переподключаюсь…")
     await a.connectNet()
   else:
     a.state.status = "неизвестная команда: " & name
